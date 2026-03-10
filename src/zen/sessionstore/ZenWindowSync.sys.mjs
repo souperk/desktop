@@ -632,21 +632,24 @@ class nsZenWindowSync {
    *
    * @param {object} aOurTab - The tab in the current window.
    * @param {object} aOtherTab - The tab in the other window.
+   * @returns {Promise<boolean>} True if the swap succeeded, false otherwise.
    */
   async #swapBrowserDocShellsAsync(aOurTab, aOtherTab) {
     if (!this.#canSwapBrowsers(aOurTab, aOtherTab)) {
       this.log(
         `Cannot swap browsers between tabs ${aOurTab.id} and ${aOtherTab.id} due to process mismatch`
       );
-      return;
+      return false;
     }
     if (aOtherTab.closing) {
       this.log(`Cannot swap browsers, other tab ${aOtherTab.id} is closing`);
-      return;
+      return false;
     }
+    let swapped = false;
     await this.#styleSwapedBrowsers(aOurTab, aOtherTab, () => {
-      this.#swapBrowserDocShellsInner(aOurTab, aOtherTab);
+      swapped = this.#swapBrowserDocShellsInner(aOurTab, aOtherTab);
     });
+    return swapped;
   }
 
   /**
@@ -716,6 +719,7 @@ class nsZenWindowSync {
    * @param {object} options - Options object.
    * @param {boolean} options.focus - Indicates if the tab should be focused after the swap.
    * @param {boolean} options.onClose - Indicates if the swap is done during a tab close operation.
+   * @returns {boolean} True if the swap succeeded, false otherwise.
    */
   #swapBrowserDocShellsInner(aOurTab, aOtherTab, { focus = true, onClose = false } = {}) {
     // Can't swap between chrome and content processes.
@@ -723,7 +727,7 @@ class nsZenWindowSync {
       this.log(
         `Cannot swap browsers between tabs ${aOurTab.id} and ${aOtherTab.id} due to process mismatch`
       );
-      return;
+      return false;
     }
     // Running `swapBrowsersAndCloseOther` doesn't expect us to use the tab after
     // the operation, so it doesn't really care about cleaning up the other tab.
@@ -786,6 +790,7 @@ class nsZenWindowSync {
       aOurTab.ownerGlobal.gBrowser._adjustFocusAfterTabSwitch(aOurTab);
       aOurTab.linkedBrowser.docShellIsActive = true;
     }
+    return true;
   }
 
   /**
@@ -889,7 +894,12 @@ class nsZenWindowSync {
    * @param {Function} filter - A function to filter the tabs.
    * @returns {object | null} The active tab from other windows if found, otherwise null.
    */
-  #getActiveTabFromOtherWindows(aWindow, aTabId, filter = (tab) => tab?._zenContentsVisible) {
+  #getActiveTabFromOtherWindows(
+    aWindow,
+    aTabId,
+    filter = (tab) =>
+      tab?._zenContentsVisible && tab?.linkedBrowser?.currentURI?.spec !== "about:blank"
+  ) {
     return this.#runOnAllWindows(aWindow, (win) => {
       const tab = this.getItemFromWindow(win, aTabId);
       if (filter(tab)) {
@@ -920,16 +930,20 @@ class nsZenWindowSync {
         if (!tab.linkedBrowser) {
           continue;
         }
-        delete tab._zenContentsVisible;
-        this.#swapBrowserDocShellsInner(targetTab, tab, {
+        const swapped = this.#swapBrowserDocShellsInner(targetTab, tab, {
           focus: targetTab.selected,
           onClose: true,
         });
-        this.#swapedTabsEntriesForWC.set(tab.linkedBrowser.permanentKey, targetTab);
-        // We can animate later, whats important is to always stay on the same
-        // process and avoid async operations here to avoid the closed window
-        // being unloaded before the swap is done.
-        this.#styleSwapedBrowsers(targetTab, tab);
+        if (swapped) {
+          delete tab._zenContentsVisible;
+          this.#swapedTabsEntriesForWC.set(tab.linkedBrowser.permanentKey, targetTab);
+          // We can animate later, whats important is to always stay on the same
+          // process and avoid async operations here to avoid the closed window
+          // being unloaded before the swap is done.
+          this.#styleSwapedBrowsers(targetTab, tab);
+        } else {
+          delete targetTab._zenContentsVisible;
+        }
       }
     }
   }
@@ -955,8 +969,12 @@ class nsZenWindowSync {
         );
         if (otherTabToShow) {
           otherTabToShow._zenContentsVisible = true;
-          delete tab._zenContentsVisible;
-          await this.#swapBrowserDocShellsAsync(otherTabToShow, tab);
+          const swapped = await this.#swapBrowserDocShellsAsync(otherTabToShow, tab);
+          if (swapped) {
+            delete tab._zenContentsVisible;
+          } else {
+            delete otherTabToShow._zenContentsVisible;
+          }
         }
       }
     }
@@ -966,10 +984,17 @@ class nsZenWindowSync {
         continue;
       }
       const otherSelectedTab = this.#getActiveTabFromOtherWindows(aWindow, selectedTab.id);
-      selectedTab._zenContentsVisible = true;
       if (otherSelectedTab) {
+        selectedTab._zenContentsVisible = true;
         delete otherSelectedTab._zenContentsVisible;
-        promises.push(this.#swapBrowserDocShellsAsync(selectedTab, otherSelectedTab));
+        promises.push(
+          this.#swapBrowserDocShellsAsync(selectedTab, otherSelectedTab).then((swapped) => {
+            if (!swapped) {
+              delete selectedTab._zenContentsVisible;
+              otherSelectedTab._zenContentsVisible = true;
+            }
+          })
+        );
       }
     }
     await Promise.all(promises);
